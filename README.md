@@ -2,6 +2,39 @@
 
 A small modular FastAPI application for registering devices and recording offline-transition alerts. It does not ping devices or use a database. All data is held in memory and disappears when the process restarts.
 
+## Project flow
+
+```mermaid
+flowchart LR
+  Client[Swagger or API client] --> Routes[FastAPI routes]
+  Routes --> Service[Device service]
+  Service --> Repository[In-memory repository]
+  Service -->|online to offline| Event[Offline alert hook]
+  Event --> Repository
+  Routes -->|existing device| Probe[Simulated async probe]
+```
+
+1. FastAPI validates incoming device and status data and passes it to a route.
+2. The route calls the service, which applies business rules and uses the repository to read or update devices.
+3. When an existing device changes from online to offline, the service calls the event hook to save one alert. Registering an offline device or repeating an offline update does not create an alert.
+4. The summary is calculated from stored devices. A probe checks that the device exists, then simulates a short I/O wait without changing its status or alerts.
+5. Central exception handlers return 409 for duplicate IDs and 404 for missing IDs; FastAPI returns 422 for invalid input.
+
+The repository is shared across requests in a single application process. It returns copies of stored data and implements the repository protocol used by the service and event hook.
+
+## API endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/devices` | Register a device (201; duplicate ID: 409). |
+| GET | `/devices` | List registered devices. |
+| GET | `/devices/summary` | Count online and offline devices and list unique types. |
+| GET | `/devices/{device_id}` | Retrieve a device (404 if missing). |
+| PATCH | `/devices/{device_id}/status` | Update a device status (404 if missing). |
+| GET | `/devices/{device_id}/probe` | Run a simulated probe (404 if missing). |
+| GET | `/alerts` | List recorded offline alerts. |
+| GET | `/health` | Return `{"status": "ok"}`. |
+
 ## Setup and start
 
 From the project root, create and activate a virtual environment, then install dependencies:
@@ -51,7 +84,7 @@ Each service test uses a fresh repository. Invalid fields and IPv4 addresses pro
 
 ## Architecture
 
-- Routes validate requests and translate service errors into HTTP responses.
+- Routes receive requests; FastAPI validates input and central exception handlers translate service errors into HTTP responses.
 - The service enforces duplicate and missing-device rules, summarizes the fleet, and detects online-to-offline transitions.
 - The repository owns the device dictionary and alert list, returning copies to callers; its protocol defines the methods used by the service and event hook.
 - The event hook creates a UTC-stamped offline alert through the repository.
