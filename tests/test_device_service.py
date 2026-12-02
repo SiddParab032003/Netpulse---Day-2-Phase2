@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timezone
 
 import pytest
@@ -12,6 +13,7 @@ from app.services.device_service import (
     DeviceNotFoundError,
     DeviceService,
 )
+from app.services.probe import simulate_device_probe
 
 
 @pytest.fixture
@@ -89,6 +91,61 @@ def test_repository_returns_copies(service, device):
     assert service.list_alerts()[0].message != "Changed"
 
 
+def test_empty_summary(service):
+    assert service.get_device_summary() == {
+        "total_devices": 0,
+        "online_count": 0,
+        "offline_count": 0,
+        "device_types": [],
+    }
+
+
+def test_populated_summary(service, device):
+    service.register(device)
+    service.register(device.model_copy(update={"device_id": "SW-102", "device_type": "switch"}))
+    service.register(device.model_copy(update={"device_id": "RTR-103"}))
+    service.update_status("RTR-101", "offline")
+    assert service.get_device_summary() == {
+        "total_devices": 3,
+        "online_count": 2,
+        "offline_count": 1,
+        "device_types": ["router", "switch"],
+    }
+
+
+def test_summary_route(client, device):
+    assert client.post("/devices", json=device.model_dump(mode="json")).status_code == 201
+    assert client.get("/devices/summary").json() == {
+        "total_devices": 1,
+        "online_count": 1,
+        "offline_count": 0,
+        "device_types": ["router"],
+    }
+
+
+def test_simulated_probe():
+    assert asyncio.run(simulate_device_probe("RTR-101")) == {
+        "device_id": "RTR-101",
+        "reachable": True,
+        "simulated": True,
+    }
+
+
+def test_probe_route_does_not_change_device_or_alerts(client, device):
+    assert client.post("/devices", json=device.model_dump(mode="json")).status_code == 201
+    client.patch("/devices/RTR-101/status", json={"status": "offline"})
+    before_device = client.get("/devices/RTR-101").json()
+    before_alerts = client.get("/alerts").json()
+    assert client.get("/devices/RTR-101/probe").json() == {
+        "device_id": "RTR-101",
+        "reachable": True,
+        "simulated": True,
+    }
+    assert client.get("/devices/RTR-101").json() == before_device
+    assert client.get("/alerts").json() == before_alerts
+    assert client.get("/devices/missing/probe").status_code == 404
+
+
 def test_api_walkthrough(client, device):
     payload = device.model_dump(mode="json")
     assert client.get("/health").json() == {"status": "ok"}
@@ -106,14 +163,21 @@ def test_api_walkthrough(client, device):
 
 
 def test_api_errors_and_schema(client, device):
-    assert client.get("/devices/missing").status_code == 404
+    assert client.get("/devices/missing").json() == {"detail": "Device not found"}
     assert client.patch("/devices/missing/status", json={"status": "offline"}).status_code == 404
+    assert client.patch("/devices/missing/status", json={"status": "unknown"}).status_code == 422
+    payload = device.model_dump(mode="json")
+    assert client.post("/devices", json=payload).status_code == 201
+    duplicate = client.post("/devices", json=payload)
+    assert duplicate.status_code == 409
+    assert duplicate.json() == {"detail": "Device ID already exists"}
     for field, value in [("ip_address", "::1"), ("status", "unknown"), ("device_type", "desktop")]:
         payload = device.model_dump(mode="json")
         payload[field] = value
         assert client.post("/devices", json=payload).status_code == 422
     schema = client.get("/openapi.json").json()
-    assert sum(len(methods) for methods in schema["paths"].values()) == 6
+    assert sum(len(methods) for methods in schema["paths"].values()) == 8
     assert "409" in schema["paths"]["/devices"]["post"]["responses"]
     assert "404" in schema["paths"]["/devices/{device_id}"]["get"]["responses"]
     assert "404" in schema["paths"]["/devices/{device_id}/status"]["patch"]["responses"]
+    assert "404" in schema["paths"]["/devices/{device_id}/probe"]["get"]["responses"]
